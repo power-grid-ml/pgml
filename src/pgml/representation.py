@@ -27,7 +27,8 @@ representation it was built in, named by ``GridMetadata.tags["phase_mode"]``
 
 Every consumer that compares grids across representations goes through
 :func:`system_totals` (system voltages and totals from any representation), and
-:func:`to_per_phase_equivalent` migrates a ``"legacy_ll"`` grid. The conversion rule
+:func:`to_per_phase_equivalent` migrates a ``"legacy_ll"`` grid or reduces a balanced
+``"three_phase"`` grid to its per-phase equivalent. The conversion rule
 itself is written once, in :mod:`pgml.convert._common` (``equivalent_voltage``,
 ``equivalent_power``, ``equivalent_control``, ``equivalent_voltage_regulation``); this
 module reuses it.
@@ -303,10 +304,16 @@ def _update(model: Any, names: tuple[str, ...], fn: Callable[[Any], Any]) -> Any
 
 
 def _rescale_grid(
-    grid: Grid, volt: Callable[[Any], Any], power: Callable[[Any], Any]
+    grid: Grid,
+    volt: Callable[[Any], Any],
+    power: Callable[[Any], Any],
+    *,
+    source_voltage: bool = True,
 ) -> Grid:
     """Copy of ``grid`` with every system voltage / power field mapped by ``volt`` /
-    ``power``. Impedances, admittances, ampacities and per-unit fields are untouched."""
+    ``power``. Impedances, admittances, ampacities and per-unit fields are untouched.
+    ``source_voltage=False`` leaves ``Source.u_ref_v`` as stored (a three-phase source
+    already holds the line-to-neutral emf of each phase)."""
     from pgml.convert._common import _CONTROL_POWER_FIELDS
 
     nodes = [n.model_copy(update={"u_rated_v": volt(n.u_rated_v)}) for n in grid.nodes]
@@ -318,7 +325,7 @@ def _rescale_grid(
         branches.append(br)
     appliances = []
     for ap in grid.appliances:
-        if getattr(ap, "u_ref_v", None) is not None:
+        if source_voltage and getattr(ap, "u_ref_v", None) is not None:
             ap = _update(ap, ("u_ref_v",), volt)
         ap = _update(ap, _POWER_FIELDS, power)
         control = getattr(ap, "control", None)
@@ -343,6 +350,134 @@ def _rescale_grid(
         for k, t in grid.types.transformers.items()
     }
     types = grid.types.model_copy(update={"transformers": transformers})
+    return grid.model_copy(
+        update={
+            "nodes": nodes,
+            "branches": branches,
+            "appliances": appliances,
+            "types": types,
+        }
+    )
+
+
+_BALANCED_PHASES = (Phase.A, Phase.B, Phase.C)
+#: Per-phase matrix fields reduced to their positive-sequence value, per element kind.
+_SEQUENCE_MATRIX_FIELDS = {
+    "line": (
+        "series_resistance_ohm_per_m",
+        "series_inductance_h_per_m",
+        "shunt_capacitance_f_per_m",
+        "shunt_conductance_s_per_m",
+    ),
+    "source": ("resistance_ohm", "inductance_h"),
+}
+#: Per-phase vectors that must agree across the phases and are then dropped.
+_PER_PHASE_VECTORS = ("p_nom_per_phase_w", "q_nom_per_phase_var")
+
+
+def _positive_sequence(value: Any, what: str, rtol: float) -> list[list[float]]:
+    """``[[self - mutual]]`` of a phase-rotation-symmetric 3x3 matrix (refused otherwise)."""
+    m = _matrix(value)
+    n = len(m)
+    if n != 3 or any(len(row) != 3 for row in m):
+        raise InputError(f"{what} is not a 3x3 per-phase matrix.")
+    diag = [m[i][i] for i in range(3)]
+    mutual = [m[i][j] for i in range(3) for j in range(3) if i != j]
+    scale = max((abs(x) for row in m for x in row), default=0.0) or 1.0
+    if max(diag) - min(diag) > rtol * scale or max(mutual) - min(mutual) > rtol * scale:
+        raise InputError(
+            f"{what} is not balanced (self terms {diag}, mutual terms {mutual}); only a "
+            "balanced three-phase grid has a per-phase equivalent."
+        )
+    return [[sum(diag) / 3.0 - sum(mutual) / 6.0]]
+
+
+def _require_abc(phases: Any, what: str) -> None:
+    if tuple(phases) != _BALANCED_PHASES:
+        raise InputError(
+            f"{what} connects phases {tuple(p.value for p in phases)}; a balanced "
+            "three-phase grid connects (A, B, C) everywhere."
+        )
+
+
+def _phase_a_of_balanced(grid: Grid, rtol: float) -> Grid:
+    """Copy of a balanced three-phase ``grid`` restricted to phase A (values unscaled)."""
+    if not grid.nodes:
+        raise InputError("the grid has no nodes.")
+    if getattr(grid, "measurement_devices", None):
+        raise InputError(
+            "a three-phase grid with measurement devices is not reduced: their channels "
+            "name phases the per-phase equivalent does not keep."
+        )
+    one = (Phase.A,)
+    nodes = []
+    for node in grid.nodes:
+        _require_abc(node.phases, f"node {node.id}")
+        nodes.append(node.model_copy(update={"phases": one}))
+    branches = []
+    for br in grid.branches:
+        what = f"{getattr(br, 'component', 'branch')} {br.id}"
+        _require_abc(br.from_phases, what)
+        _require_abc(br.to_phases, what)
+        if getattr(br, "centre_tap", None) is not None:
+            raise InputError(f"{what} is centre-tapped (a split-phase unit).")
+        update: dict[str, Any] = {"from_phases": one, "to_phases": one}
+        if getattr(br, "conductor_geometry", None) is not None:
+            raise InputError(
+                f"{what} carries a conductor geometry (phase-domain data)."
+            )
+        if getattr(br, "harmonic_line_model", None) == "sequence_aware":
+            # the positive-sequence part of a sequence-aware line is what the
+            # per-phase equivalent keeps (the converters' one-phase model)
+            update["harmonic_line_model"] = "positive_sequence"
+        for field in _SEQUENCE_MATRIX_FIELDS.get(getattr(br, "component", ""), ()):
+            value = getattr(br, field, None)
+            if value is not None:
+                update[field] = _positive_sequence(value, f"{what} {field}", rtol)
+        if getattr(br, "component", None) not in ("line", "transformer", "switch"):
+            raise InputError(
+                f"{what}: only lines, transformers and switches are reduced to the "
+                "per-phase equivalent."
+            )
+        branches.append(br.model_copy(update=update))
+    appliances = []
+    for ap in grid.appliances:
+        what = f"{getattr(ap, 'component', 'appliance')} {ap.id}"
+        _require_abc(ap.phases, what)
+        update = {"phases": one}
+        if getattr(ap, "spectrum_per_phase", None):
+            raise InputError(f"{what} has per-phase spectra.")
+        for field in _PER_PHASE_VECTORS:
+            vec = getattr(ap, field, None)
+            if vec is None:
+                continue
+            values = [_to_float(v) for v in vec]
+            scale = max((abs(v) for v in values), default=0.0) or 1.0
+            if max(values) - min(values) > rtol * scale:
+                raise InputError(f"{what} {field} differs between phases: {values}.")
+            update[field] = None
+        if getattr(ap, "component", None) == "source":
+            for field in ("u_ref_v", "u_angle_deg"):
+                update[field] = (_to_float(tuple(getattr(ap, field))[0]),)
+            u_ref = [_to_float(v) for v in ap.u_ref_v]
+            if max(u_ref) - min(u_ref) > rtol * (max(u_ref) or 1.0):
+                raise InputError(f"{what} u_ref_v differs between phases: {u_ref}.")
+            for field in _SEQUENCE_MATRIX_FIELDS["source"]:
+                update[field] = _positive_sequence(
+                    getattr(ap, field), f"{what} {field}", rtol
+                )
+        appliances.append(ap.model_copy(update=update))
+    line_types = {}
+    for key, lt in (getattr(grid.types, "lines", None) or {}).items():
+        update = {"n_phases": 1}
+        for field in _SEQUENCE_MATRIX_FIELDS["line"]:
+            value = getattr(lt, field, None)
+            if value is not None:
+                update[field] = _positive_sequence(
+                    value, f"line type {key} {field}", rtol
+                )
+        line_types[key] = lt.model_copy(update=update)
+    types = grid.types.model_copy(update={"lines": line_types})
     return grid.model_copy(
         update={
             "nodes": nodes,
@@ -424,8 +559,10 @@ def mark_legacy(grid: Grid) -> Grid:
     return _with_tag(grid, _LEGACY_LL)
 
 
-def to_per_phase_equivalent(grid: Grid, *, assume_legacy: bool = False) -> Grid:
-    """Migrate a line-to-line single-phase equivalent to the per-phase equivalent.
+def to_per_phase_equivalent(
+    grid: Grid, *, assume_legacy: bool = False, rtol: float = 1e-9
+) -> Grid:
+    """The per-phase equivalent of a line-to-line equivalent or a balanced three-phase grid.
 
     A ``"legacy_ll"`` grid (:func:`mark_legacy`) carries the line-to-line voltage on its
     one-phase nodes and three-phase totals on its appliances. This returns a copy in the
@@ -437,33 +574,63 @@ def to_per_phase_equivalent(grid: Grid, *, assume_legacy: bool = False) -> Grid:
     Branch currents of the result are the conductor currents. The rule is the converters'
     own (``pgml.convert._common.equivalent_*``).
 
+    A ``"three_phase"`` grid whose every element is BALANCED is reduced to the same
+    representation: every node and branch keeps phase ``A`` only; each per-phase matrix
+    (line series resistance / inductance / shunt capacitance / conductance, source
+    resistance / inductance) becomes its positive-sequence value, the mean self term
+    minus the mean mutual term, and a ``"sequence_aware"`` harmonic line model becomes
+    ``"positive_sequence"``; a source keeps its phase-``A`` emf (already
+    line-to-neutral) and angle; then the rating and power rule above applies (node and
+    transformer ratings line-to-line -> line-to-neutral, totals -> one third). For a balanced network the positive-sequence
+    state of the result equals the phase-``A`` state of the three-phase grid. Balanced
+    means: every node is ``(A, B, C)``, every branch and appliance connects ``(A, B, C)``,
+    every per-phase matrix is symmetric under phase rotation (equal self terms, equal
+    mutual terms, within ``rtol`` of its largest entry), no per-phase powers or spectra
+    that differ between phases, no centre-tapped transformer, no line conductor
+    geometry, no measurement devices.
+    Anything else is refused rather than approximated.
+
     Parameters
     ----------
     grid:
         A ``"legacy_ll"`` grid, or an untagged grid together with
-        ``assume_legacy=True``; every node must have exactly one phase. Not modified.
+        ``assume_legacy=True`` (every node must have exactly one phase), or a balanced
+        ``"three_phase"`` grid. Not modified.
     assume_legacy:
         Read an UNTAGGED grid as ``"legacy_ll"``. Without it an untagged grid is refused:
         by the schema its one-phase nodes are already line-to-neutral, and migrating a
         grid that really holds line-to-neutral values would scale it twice.
+    rtol:
+        Relative tolerance of the balance check of a ``"three_phase"`` grid's matrices
+        and per-phase values.
 
     Returns
     -------
     Grid
-        The migrated copy; ``grid`` itself, unchanged, when it is already tagged
+        The converted copy; ``grid`` itself, unchanged, when it is already tagged
         ``"single_phase_equiv"``.
 
     Raises
     ------
     InputError
         When the grid carries another ``phase_mode`` tag, is untagged without
-        ``assume_legacy``, has a node with more than one phase, or has no nodes.
+        ``assume_legacy``, has a node with more than one phase (``"legacy_ll"``), is a
+        ``"three_phase"`` grid that is not balanced, or has no nodes.
     """
     from pgml.convert._common import PhaseMode, equivalent_power, equivalent_voltage
 
     mode = phase_mode_of(grid)
     if mode == "single_phase_equiv":
         return grid
+    if mode == "three_phase":
+        single = PhaseMode.SINGLE_PHASE_EQUIV
+        out = _rescale_grid(
+            _phase_a_of_balanced(grid, rtol),
+            lambda u: equivalent_voltage(single, u),
+            lambda p: equivalent_power(single, p),
+            source_voltage=False,
+        )
+        return _with_tag(out, single.value)
     if mode is None and not assume_legacy:
         raise InputError(
             f"grid carries no {PHASE_MODE_TAG!r} tag and is read by the schema rule "
