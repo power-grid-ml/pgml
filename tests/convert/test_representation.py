@@ -201,11 +201,69 @@ def test_migration_of_an_untagged_grid_needs_assume_legacy():
 
 def test_migration_refuses_other_representations():
     three, _ = to_grid(_net(), phase_mode=PhaseMode.THREE_PHASE)
-    with pytest.raises(InputError):
-        to_per_phase_equivalent(three)
     three.metadata.tags.pop(PHASE_MODE_TAG)
     with pytest.raises(InputError):
+        to_per_phase_equivalent(three)
+    with pytest.raises(InputError):
         to_per_phase_equivalent(three, assume_legacy=True)  # three-phase nodes
+    three.metadata.tags[PHASE_MODE_TAG] = "as_built"
+    with pytest.raises(InputError, match="as_built"):
+        to_per_phase_equivalent(three)
+
+
+def _phase_a_state(grid):
+    """Fundamental phase-A voltage phasor per node id of a solved grid."""
+    from pgml.assembly import node_phase_index
+    from pgml.simulation import SimulationConfig, simulate
+
+    state = simulate(grid, SimulationConfig(), strict=True)
+    v = state.v.reshape(-1, state.v.shape[-1])[0]  # the fundamental, [N]
+    index = node_phase_index(grid)
+    out = {}
+    for row, node in enumerate(index.node_ids.tolist()):
+        out.setdefault(int(node), complex(v[row]))  # each node's first row is phase A
+    return out
+
+
+def test_a_balanced_three_phase_grid_reduces_to_the_per_phase_equivalent():
+    """The reduction equals the converter's own per-phase equivalent, value by value and
+    in the solved state."""
+    from pgml.schemas.grid_schema import Generator, Phase
+
+    net = _net()
+    three, _ = to_grid(net, phase_mode=PhaseMode.THREE_PHASE)
+    per_phase, _ = to_grid(net)
+    reduced = to_per_phase_equivalent(three)
+    assert phase_mode_of(three) == "three_phase"  # input untouched
+    _assert_matches_per_phase(reduced, per_phase)
+    assert all(tuple(n.phases) == (Phase.A,) for n in reduced.nodes)
+    for a, b in zip(reduced.branches, per_phase.branches):
+        assert tuple(a.from_phases) == tuple(b.from_phases) == (Phase.A,)
+        if isinstance(a, Line):
+            for field in ("series_resistance_ohm_per_m", "series_inductance_h_per_m"):
+                assert float(getattr(a, field)[0][0]) == pytest.approx(
+                    float(getattr(b, field)[0][0]), rel=1e-9
+                )
+    gen = next(a for a in reduced.appliances if isinstance(a, Generator))
+    ref = next(a for a in per_phase.appliances if isinstance(a, Generator))
+    assert gen.p_nom_w == pytest.approx(ref.p_nom_w, rel=1e-14)
+    # the solved fundamental: phase A of the three-phase grid = the per-phase equivalent
+    v3, v1 = _phase_a_state(three), _phase_a_state(reduced)
+    assert v3.keys() == v1.keys()
+    for node in v3:
+        assert abs(v1[node] - v3[node]) <= 1e-6 * abs(v3[node])
+
+
+def test_an_unbalanced_three_phase_grid_is_refused():
+    three, _ = to_grid(_net(), phase_mode=PhaseMode.THREE_PHASE)
+    line = next(b for b in three.branches if isinstance(b, Line))
+    r = [list(map(float, row)) for row in line.series_resistance_ohm_per_m]
+    r[1][1] *= 1.5
+    three.branches[three.branches.index(line)] = line.model_copy(
+        update={"series_resistance_ohm_per_m": r}
+    )
+    with pytest.raises(InputError, match="not balanced"):
+        to_per_phase_equivalent(three)
 
 
 def _office_net():

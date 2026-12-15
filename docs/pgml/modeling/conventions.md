@@ -112,6 +112,10 @@ single-phase equivalents with the line-to-line voltage on the one-phase nodes an
 three-phase totals on the appliances (currents √3 too large). Such a file must carry the tag
 value `"legacy_ll"` (`mark_legacy`) to be read the old way, or be migrated with
 `to_per_phase_equivalent`; exporters write a `legacy_ll` grid as the older converters did.
+A balanced `"three_phase"` grid (every node and element on `(A, B, C)`, every per-phase
+matrix symmetric under phase rotation) reduces to the same per-phase equivalent with
+`to_per_phase_equivalent`: phase A is kept, each matrix becomes its positive-sequence value
+(mean self minus mean mutual term), and the rating and power rule of the table applies.
 
 | `phase_mode` | one-phase node `u_rated_v` | appliance powers, transformer `s_rated_va` | transformer rated voltages |
 |---|---|---|---|

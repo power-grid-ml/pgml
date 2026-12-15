@@ -31,8 +31,9 @@ Signatures: docstrings / `API_INDEX.md`.
 - `representation.py` — the `phase_mode` tag (`PHASE_MODE_TAG`, `PHASE_MODES`), `phase_mode_of`,
   `system_totals` (system voltages/totals of a grid in any representation),
   `mark_legacy` (tags an older converter's line-to-line equivalent `legacy_ll`),
-  `to_per_phase_equivalent` (migrates a `legacy_ll` grid; an untagged one only with
-  `assume_legacy=True`) and `positive_sequence_resistance_ohm_per_m`. The scaling rule is
+  `to_per_phase_equivalent` (migrates a `legacy_ll` grid, an untagged one only with
+  `assume_legacy=True`; reduces a balanced `three_phase` grid to phase A with
+  positive-sequence matrices, refusing anything unbalanced) and `positive_sequence_resistance_ohm_per_m`. The scaling rule is
   `convert/_common.py`'s. Invariant: an untagged grid is read by the schema rule (one-phase
   node = line-to-neutral single-phase circuit, powers as stored); only `legacy_ll` reads
   one-phase nodes as line-to-line.
