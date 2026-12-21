@@ -344,6 +344,11 @@ def _check_inputs(
         )
     if all(v is None for v in limits.to_dict().values()):
         raise InputError("limits disable every limit; the stress would be empty")
+    if limits.v_rise_max_pu is not None:
+        raise InputError(
+            "the stress is measured from 1 pu, not from a base case: "
+            "HostingLimits.v_rise_max_pu is a hosting-capacity limit only"
+        )
     if limits.v_max_pu is not None and limits.v_max_pu <= 1.0:
         raise InputError(
             f"the stress is measured from 1 pu: v_max_pu must exceed 1, got "

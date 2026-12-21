@@ -25,7 +25,10 @@ Hosting capacity
 :func:`~pgml.studies.hosting_capacity` searches, for every candidate bus at once, the
 largest new generation or demand that keeps the :class:`~pgml.studies.HostingLimits`;
 :func:`~pgml.studies.branch_ratings` resolves the line ampacities and transformer ratings
-those limits are checked against. User guide: :doc:`../studies/hosting-capacity`.
+those limits are checked against. :func:`~pgml.studies.adoption_hosting_capacity` adds
+many units along adoption paths; :func:`~pgml.studies.pv_hosting_capacity` draws random
+rooftop-PV paths (:class:`~pgml.studies.PVHostingConfig`) and reports the distribution of
+the hosting capacity over them. User guide: :doc:`../studies/hosting-capacity`.
 
 Enhancement sensitivities
 -------------------------

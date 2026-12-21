@@ -167,3 +167,33 @@ search reports the end of the first feasible interval it brackets, which need no
 first one; scan such a candidate with a few explicit caps (`p_max_w`) when in doubt.
 
 The study runs without an autograd graph and does not modify the grid passed in.
+
+## Adoption paths and the probabilistic PV hosting capacity
+
+{func}`~pgml.studies.adoption_hosting_capacity` asks how much generation a grid takes when
+many units are added one after the other. A path is a sequence of units `(node_id, p_w)`
+(system watts) in installation order. The added power `t` installs the units in that order,
+the last one in part, so the total added power is exactly `t`; beyond the path's total every
+unit is scaled by `t / total`. The search is the batched lockstep bisection above, with one
+scenario per path. `line_ampacity_a` gives the ampacity of lines whose grid carries no
+usable rating; it replaces {func}`~pgml.studies.branch_ratings` for the named lines.
+
+{attr}`~pgml.studies.HostingLimits.v_rise_max_pu` limits the RISE of every phase-conductor
+voltage over its value in the base case (VDE-AR-N 4105: 3 % for new generation in a
+low-voltage grid). The default limits of the adoption study are this rise of 3 % and 100 %
+line and transformer loading, without an absolute band.
+
+{func}`~pgml.studies.pv_hosting_capacity` draws `n_placements` random paths
+({class}`~pgml.studies.PVHostingConfig`): every in-service load with a positive nominal is a
+connection, each path installs one unit per connection in a random order, the unit sizes
+are log-normal (median 8 kWp, log standard deviation 0.5, clipped to 2-30 kWp by default).
+The base case is the minimum-load point: every load at `load_share` (default 10 %) of its
+stored nominal, existing generation and storage at zero. The result holds the hosting
+capacity of every path in Wp, its median and lower quantile (default 5 %) and the share of
+paths stopped by each limit kind.
+
+| Case | Measured |
+|---|---|
+| Rise limit from an unloaded base on a two-bus line | equal to the 1.03 pu band search within 2 W, `tol_w` 1 W |
+| A path whose first unit dominates | equal to {func}`~pgml.studies.hosting_capacity` at that bus within 20 W, `tol_w` 10 W |
+| Three-unit path on a 400 V feeder | serial {func}`~pgml.simulate` at the reported power keeps the 3 % rise, three tolerances above violates it |
