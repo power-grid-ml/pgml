@@ -112,6 +112,10 @@ single-phase equivalents with the line-to-line voltage on the one-phase nodes an
 three-phase totals on the appliances (currents √3 too large). Such a file must carry the tag
 value `"legacy_ll"` (`mark_legacy`) to be read the old way, or be migrated with
 `to_per_phase_equivalent`; exporters write a `legacy_ll` grid as the older converters did.
+A balanced `"three_phase"` grid (every node and element on `(A, B, C)`, every per-phase
+matrix symmetric under phase rotation) reduces to the same per-phase equivalent with
+`to_per_phase_equivalent`: phase A is kept, each matrix becomes its positive-sequence value
+(mean self minus mean mutual term), and the rating and power rule of the table applies.
 
 | `phase_mode` | one-phase node `u_rated_v` | appliance powers, transformer `s_rated_va` | transformer rated voltages |
 |---|---|---|---|
@@ -467,7 +471,7 @@ read, a foreign network under-converts, and these are the current gaps.
 
 | | converted | not read |
 |---|---|---|
-| OpenDSS | `Transformer` (scope above), `Line`, `Load`, `Capacitor`, `Reactor`, `Generator` (including `model=3`), `PVSystem`, `Storage` | three-winding transformers, regulators and tap-changer control, frequency-correction curves, a coupled `Rmatrix`/`Xmatrix` reactor, a non-grounded or two-bus terminal-2 shunt reference, a neutral earthing impedance (`Rneut`/`Xneut`) |
+| OpenDSS | `Transformer` (scope above), `Line`, `Load`, `Capacitor`, `Reactor`, `Generator` (including `model=3`), `PVSystem`, `Storage` | three-winding transformers (a split-phase service unit converts with `centre_tapped`), regulators and tap-changer control, frequency-correction curves, a coupled `Rmatrix`/`Xmatrix` reactor, a non-grounded or two-bus terminal-2 shunt reference, a neutral earthing impedance (`Rneut`/`Xneut`) |
 | pandapower | `trafo`, `line`, `load`, `sgen`, `gen`, `storage`, `shunt`, `asymmetric_load`, `switch`, `ext_grid` (including `x0x_max`/`r0x0_max`) | `trafo3w`, `impedance`, `ward`, `xward`, `dcline`, `motor`, `asymmetric_sgen`, `mag0_percent`/`mag0_rx`, `si0_hv_partial`, `xn_ohm`/`rn_ohm` |
 | pgm | `node`, `line`, `transformer`, `link`, `sym_load`, `asym_load`, `sym_gen` (with its `voltage_regulator`), `source` (including `z01_ratio`) | `asym_gen`, a `voltage_regulator` on anything other than a `sym_gen`, `three_winding_transformer`, `transformer_tap_regulator`, `shunt`, `uk_min`/`uk_max`/`pk_min`/`pk_max`, `i0_zero_sequence`/`p0_zero_sequence` |
 

@@ -140,6 +140,7 @@ _MARGIN_KEYS = (
     "vuf",
     "thd",
     "neutral_loading",
+    "v_rise_pu",
 )
 
 
@@ -162,6 +163,7 @@ class HostingCapacity:
     binding:
         ``n`` dicts naming what stops the candidate at ``p_max_w``:
         ``{"kind": "voltage", "limit": "v_max_pu" | "v_min_pu", "node_id", "phase"}``,
+        ``{"kind": "voltage_rise", "node_id", "phase"}``,
         ``{"kind": "line", "branch_id"}``, ``{"kind": "line_neutral", "branch_id"}``,
         ``{"kind": "transformer", "branch_id"}``, ``{"kind": "vuf", "node_id"}``,
         ``{"kind": "thd", "node_id", "phase"}``, ``{"kind": "convergence"}`` (no
@@ -169,9 +171,10 @@ class HostingCapacity:
         :attr:`p_cap_w`.
     margins:
         ``{key: [n] float64}`` for the keys ``v_min_pu``, ``v_max_pu``,
-        ``line_loading``, ``transformer_loading``, ``vuf``, ``thd`` and
-        ``neutral_loading``, evaluated at ``p_max_w``: how far the tightest element of
-        each limit is from it, in that limit's unit (pu for the voltage band, a fraction
+        ``line_loading``, ``transformer_loading``, ``vuf``, ``thd``,
+        ``neutral_loading`` and ``v_rise_pu``, evaluated at ``p_max_w``: how far the
+        tightest element of each limit is from it, in that limit's unit (pu for the
+        voltage band and the rise over the base case, a fraction
         for loading, unbalance and THD); positive is inside the limit. An element
         violated in the base case counts too, so the margin of its limit is negative.
         ``NaN`` where the limit is disabled or has no element to check (no rated line,
@@ -281,7 +284,10 @@ class HostingCapacity:
             direction=str(data["direction"]),
             p_max_w=_arr(data["p_max_w"]),
             binding=tuple(dict(b) for b in data["binding"]),
-            margins={key: _arr(data["margins"][key]) for key in _MARGIN_KEYS},
+            margins={
+                key: _arr(data["margins"].get(key, [None] * len(data["node_ids"])))
+                for key in _MARGIN_KEYS
+            },
             iterations=np.array(data["iterations"], dtype=np.int64),
             p_cap_w=float(data["p_cap_w"]),
             tol_w=_arr(data["tol_w"]),
@@ -314,6 +320,7 @@ class _Evaluation:
     margins: dict  # key -> [B] float64
     converged: np.ndarray  # [B] bool
     excess: np.ndarray  # [B, E] float64
+    v_pu: Optional[np.ndarray] = None  # [B, R] float64, when the rise limit is set
 
     @staticmethod
     def concat(parts: list["_Evaluation"]) -> "_Evaluation":
@@ -329,6 +336,9 @@ class _Evaluation:
             },
             converged=np.concatenate([e.converged for e in parts]),
             excess=np.concatenate([e.excess for e in parts], axis=0),
+            v_pu=None
+            if parts[0].v_pu is None
+            else np.concatenate([e.v_pu for e in parts], axis=0),
         )
 
 
@@ -374,8 +384,14 @@ class _Study:
         config: SimulationConfig,
         dtype: torch.dtype,
         device: Optional[torch.device],
+        line_ampacity_a: Optional[Mapping[int, float]] = None,
+        plan=None,
     ) -> None:
         self.limits = limits
+        self.line_ampacity_a = line_ampacity_a
+        # ``plan(trial_w, cand) -> [B, D]`` system watts of every added device per
+        # scenario; ``None``: scenario k carries candidate cand[k]'s device alone.
+        self.plan = plan
         self.config = config
         self.dtype = dtype
         self.device = device
@@ -430,6 +446,7 @@ class _Study:
         # binding only where their relative excess grows beyond the tie tolerance.
         self.base_excess: Optional[np.ndarray] = None
         self.base_violated: Optional[np.ndarray] = None
+        self.base_v_pu: Optional[np.ndarray] = None
         # Scenarios per batched solve: the dense Newton step holds a real [2N, 2N]
         # Jacobian, its factorization and the directional derivatives it is built from.
         real_size = torch.empty((), dtype=self.real).element_size()
@@ -440,7 +457,7 @@ class _Study:
     # -- static tables ------------------------------------------------------ #
     def _build_tables(self) -> None:
         """Row and branch index tables of every element a limit is checked on."""
-        self.elements = _LimitElements(self.grid)
+        self.elements = _LimitElements(self.grid, self.line_ampacity_a)
         self.n_rows = self.elements.n_rows
 
     # -- one batched evaluation -------------------------------------------- #
@@ -448,6 +465,8 @@ class _Study:
         """Compare later evaluations against this converged base case (scenario 0)."""
         self.base_excess = base.excess[0]
         self.base_violated = base.excess[0] > 0.0
+        if base.v_pu is not None:
+            self.base_v_pu = base.v_pu[0]
 
     def evaluate(self, trial_w: np.ndarray, cand: np.ndarray) -> _Evaluation:
         """Scenario ``k`` = candidate ``cand[k]`` at ``trial_w[k]`` W (system power), in
@@ -464,13 +483,22 @@ class _Study:
     def _evaluate_slice(self, trial_w: np.ndarray, cand: np.ndarray) -> _Evaluation:
         """Solve one batch, scenario ``k`` = candidate ``cand[k]`` at ``trial_w[k]`` W."""
         b = int(trial_w.shape[0])
-        p = torch.as_tensor(
-            trial_w * self.stored_per_system_w, dtype=self.real, device=self.device
-        )
-        # [B, B]: column k is candidate cand[k]'s power in every scenario of the batch
-        p_diag = torch.diag(p)
+        if self.plan is None:
+            p = torch.as_tensor(
+                trial_w * self.stored_per_system_w, dtype=self.real, device=self.device
+            )
+            # [B, B]: column k is candidate cand[k]'s power in every scenario of the batch
+            p_diag = torch.diag(p)
+            ids = [self.device_ids[int(c)] for c in cand]
+        else:
+            # [B, D]: column j is added device j's power in every scenario of the batch
+            p_diag = torch.as_tensor(
+                self.plan(trial_w, cand) * self.stored_per_system_w,
+                dtype=self.real,
+                device=self.device,
+            )
+            ids = list(self.device_ids)
         q_diag = p_diag * self.q_per_w
-        ids = [self.device_ids[int(c)] for c in cand]
         p_w = {**self.base_values["p_w"]}
         q_var = {**self.base_values["q_var"]}
         p_w.update({did: p_diag[:, k] for k, did in enumerate(ids)})
@@ -610,6 +638,20 @@ class _Study:
             ]
             margins["transformer_loading"] = lim_t - loading.max(axis=1)
 
+        v_rise_base = None
+        if lim.v_rise_max_pu is not None:
+            v_pu = values["v_pu"]
+            # The base evaluation itself (no base stored yet) has no rise.
+            ref = v_pu if self.base_v_pu is None else self.base_v_pu[None, :]
+            rise = v_pu - ref
+            parts.append((rise - lim.v_rise_max_pu) / lim.v_rise_max_pu)
+            descs += [
+                {"kind": "voltage_rise", "node_id": n, "phase": ph}
+                for n, ph in el.live_desc
+            ]
+            margins["v_rise_pu"] = lim.v_rise_max_pu - rise.max(axis=1)
+            v_rise_base = v_pu
+
         raw = np.concatenate(parts, axis=1) if parts else np.zeros((b, 0), np.float64)
         self.descs = descs
         finite = np.isfinite(raw).all(axis=1)
@@ -647,7 +689,71 @@ class _Study:
             margins=margins,
             converged=ok,
             excess=raw,
+            v_pu=v_rise_base,
         )
+
+
+def _search(
+    study: "_Study",
+    base: _Evaluation,
+    n: int,
+    cap: float,
+    p_max_w: Optional[float],
+    tol_w: Optional[float],
+    iterations: np.ndarray,
+    rel_tol: float = _REL_TOL,
+):
+    """The lockstep bracket and bisection over ``n`` candidates (module docstring).
+
+    Returns ``(lo, bracketed, lo_margins, hi_binding, tol)``: the largest verified power
+    per candidate, whether a violating power was found, the margins at ``lo``, the
+    binding element at the smallest violating power and the tolerance. ``iterations``
+    is incremented in place.
+    """
+    lo = np.zeros(n)
+    hi = np.full(n, np.nan)
+    lo_margins = {k: np.full(n, base.margins[k][0]) for k in _MARGIN_KEYS}
+    hi_binding: list = [None] * n
+
+    def _record(ev: _Evaluation, idx: np.ndarray, trial: np.ndarray) -> None:
+        iterations[idx] += 1
+        ok, bad = idx[ev.feasible], idx[~ev.feasible]
+        lo[ok] = trial[ev.feasible]
+        for key in _MARGIN_KEYS:
+            lo_margins[key][ok] = ev.margins[key][ev.feasible]
+        hi[bad] = trial[~ev.feasible]
+        for j, k in enumerate(np.flatnonzero(~ev.feasible)):
+            hi_binding[int(bad[j])] = ev.binding[int(k)]
+
+    everyone = np.arange(n)
+    if p_max_w is not None:
+        trial = np.full(n, cap)
+        _record(study.evaluate(trial, everyone), everyone, trial)
+    else:
+        # Double per candidate; the last trial is the cap itself, so a candidate that
+        # never violates reports exactly the cap.
+        trial_all = np.full(n, _P_START_W)
+        active = everyone
+        while active.size:
+            trial = trial_all[active]
+            ev = study.evaluate(trial, active)
+            _record(ev, active, trial)
+            grown = active[ev.feasible & (trial < cap)]
+            trial_all[grown] = np.minimum(2.0 * trial_all[grown], cap)
+            active = grown
+
+    bracketed = ~np.isnan(hi)
+    if tol_w is not None:
+        tol = np.full(n, float(tol_w))
+    else:
+        tol = rel_tol * np.where(bracketed, hi, cap)
+    while True:
+        active = np.flatnonzero(bracketed & (hi - lo > tol))
+        if not active.size:
+            break
+        mid = 0.5 * (lo[active] + hi[active])
+        _record(study.evaluate(mid, active), active, mid)
+    return lo, bracketed, lo_margins, hi_binding, tol
 
 
 def hosting_capacity(
@@ -845,49 +951,9 @@ def hosting_capacity(
         )
         study.set_base(base)
 
-        lo = np.zeros(n)
-        hi = np.full(n, np.nan)
-        lo_margins = {k: np.full(n, base.margins[k][0]) for k in _MARGIN_KEYS}
-        hi_binding: list = [None] * n
-
-        def _record(ev: _Evaluation, idx: np.ndarray, trial: np.ndarray) -> None:
-            iterations[idx] += 1
-            ok, bad = idx[ev.feasible], idx[~ev.feasible]
-            lo[ok] = trial[ev.feasible]
-            for key in _MARGIN_KEYS:
-                lo_margins[key][ok] = ev.margins[key][ev.feasible]
-            hi[bad] = trial[~ev.feasible]
-            for j, k in enumerate(np.flatnonzero(~ev.feasible)):
-                hi_binding[int(bad[j])] = ev.binding[int(k)]
-
-        everyone = np.arange(n)
-        if p_max_w is not None:
-            trial = np.full(n, cap)
-            _record(study.evaluate(trial, everyone), everyone, trial)
-        else:
-            # Double per candidate; the last trial is the cap itself, so a candidate that
-            # never violates reports exactly the cap.
-            trial_all = np.full(n, _P_START_W)
-            active = everyone
-            while active.size:
-                trial = trial_all[active]
-                ev = study.evaluate(trial, active)
-                _record(ev, active, trial)
-                grown = active[ev.feasible & (trial < cap)]
-                trial_all[grown] = np.minimum(2.0 * trial_all[grown], cap)
-                active = grown
-
-        bracketed = ~np.isnan(hi)
-        if tol_w is not None:
-            tol = np.full(n, float(tol_w))
-        else:
-            tol = _REL_TOL * np.where(bracketed, hi, cap)
-        while True:
-            active = np.flatnonzero(bracketed & (hi - lo > tol))
-            if not active.size:
-                break
-            mid = 0.5 * (lo[active] + hi[active])
-            _record(study.evaluate(mid, active), active, mid)
+        lo, bracketed, lo_margins, hi_binding, tol = _search(
+            study, base, n, cap, p_max_w, tol_w, iterations
+        )
 
     binding = tuple(
         dict(hi_binding[k]) if bracketed[k] else {"kind": "none"} for k in range(n)

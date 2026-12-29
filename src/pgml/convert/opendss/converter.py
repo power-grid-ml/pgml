@@ -116,7 +116,7 @@ import logging
 import math
 from typing import Any, Literal, Optional
 
-from pgml.assembly._params import phase_voltage_magnitude
+from pgml.assembly._params import node_voltage_magnitude
 from pgml.convert._common import (
     IdCounter,
     LineTypeCatalog,
@@ -137,8 +137,10 @@ from pgml.convert._common import (
 )
 from pgml.convert._model_differences import OPENDSS, finalize_report
 from pgml.convert._report import ConversionReport
+from pgml.convert.opendss.centre_tap import CentreTappedUnit, read_centre_tapped_unit
 from pgml.errors import ConversionError
 from pgml.schemas.grid_schema import (
+    CentreTap,
     Characteristic,
     ComplexTap,
     ConsumerType,
@@ -198,6 +200,7 @@ def to_grid(
     harmonic_line_model: Optional[str] = None,
     der_harmonics: bool = True,
     earth_return: Literal["pgml", "opendss"] = "pgml",
+    centre_tapped: Literal["raise", "centre_tap", "two_winding"] = "raise",
     return_report: bool = False,
 ) -> tuple[Grid, dict[str, Any]]:
     """Convert the currently-loaded OpenDSS circuit to a :class:`~pgml.schemas.grid_schema.Grid`.
@@ -246,6 +249,31 @@ def to_grid(
         Import native Generator/PVSystem/Storage harmonic impedance and voltage
         spectra (default True). Supports one-phase WYE and three-phase WYE/DELTA.
         False explicitly requests fundamental-only DER conversion and omits both.
+    centre_tapped:
+        What to do with a split-phase service transformer, the single-phase
+        three-winding unit of North-American feeders
+        (``buses=(hv.3, lv.1.0, lv.0.2)``, two equal half secondaries in series).
+        ``"raise"`` (default) refuses every three-winding transformer.
+        ``"centre_tap"`` (``THREE_PHASE`` only) converts the unit faithfully to a
+        :class:`~pgml.schemas.grid_schema.Transformer` with a
+        :class:`~pgml.schemas.grid_schema.CentreTap` block: the secondary keeps its two
+        legs ``X1``/``X2`` (and the neutral row when the centre tap is node 4), the
+        centre tap is earthed solidly, and loads on either leg stay on their own leg.
+        The primary impedance is split into one star branch per winding from
+        ``XHL``/``XHT``/``XLT`` (see :mod:`pgml.convert.opendss.centre_tap`).
+        ``"two_winding"`` (``SINGLE_PHASE_EQUIV`` only) is a structural substitution
+        for per-phase studies, where a node has no legs: the unit becomes a plain
+        two-winding single-phase transformer of the same kVA, primary coil voltage
+        and ratio, whose secondary is one winding at the full ``2 * kV`` of a half
+        winding; the unit's legs merge into the one secondary node, and its series
+        impedance is the primary-to-full-secondary short-circuit impedance of the
+        three-winding data. The substituted node keeps the rated voltage of a leg
+        (120 V on a 240 V secondary), so only constant-power loads see the right
+        per-unit voltage there; the leg-to-leg imbalance, the centre-tap current and
+        the 120 V half-voltage level are not represented. Either value records the
+        unit names in ``id_map["centre_tapped"]``, the count in
+        ``grid.metadata.tags["centre_tapped_units"]`` and a report entry. A
+        three-winding unit that is not of this shape raises under every value.
     return_report:
         Also return the :class:`~pgml.convert.ConversionReport` of this conversion
         as a third tuple element: every dropped element kind, every approximation
@@ -289,7 +317,8 @@ def to_grid(
       :class:`~pgml.schemas.grid_schema.Transformer` (winding 1 = HV/from,
       winding 2 = LV/to; solidly grounded wye or delta windings only).
       Three-winding transformers and zigzag windings raise
-      :class:`~pgml.errors.ConversionError`.
+      :class:`~pgml.errors.ConversionError`, except the split-phase units that
+      ``centre_tapped`` converts.
     - ``First()``/``Next()`` class iterators already skip DISABLED elements
       (verified empirically against opendssdirect 0.9.4); every element loop
       below therefore only ever sees in-service elements without an explicit
@@ -319,6 +348,19 @@ def to_grid(
       ``model`` converts as a PQ injection. A DELTA-connected ``model=3`` generator
       raises :class:`~pgml.errors.ConversionError` (the regulated row pair is
       modelled for a WYE terminal).
+    - A one-phase ``Load``/``Generator``/``PVSystem``/``Storage`` whose bus string names
+      two phases (``bus.1.2``) is ONE phase-to-phase element in either connection
+      (the second node of a one-phase wye element is its return terminal), and a
+      single-terminal ``conn=delta`` ``Capacitor``/``Reactor`` on two phases is the
+      same. It converts, under ``THREE_PHASE``, to a two-phase DELTA appliance on the
+      two phases in OpenDSS's conductor order (the inverse of the OpenDSS exporter). A
+      node with fewer than three phase rows that hosts one gets ``u_rated_ln_v`` (its
+      stored line-to-neutral value) and ``u_rated_v`` as the phase-to-phase voltage; a
+      voltage-dependent load whose ``kV`` is not that voltage is reported. A shunt's
+      one OpenDSS leg is split over the two cyclic legs of pgml's two-phase delta
+      shunt (half the admittance each, twice the inductance). Native DER harmonics
+      raise for such an element. A neutral or ground return (``bus.1``, ``bus.1.0``,
+      ``bus.1.4``) stays WYE; ``SINGLE_PHASE_EQUIV`` keeps its one-phase reading.
     - An open delta, a ``phases=2 conn=delta`` ``Load``, ``Generator``,
       ``PVSystem``, ``Storage``, ``Capacitor`` or ``Reactor``, raises
       :class:`~pgml.errors.ConversionError` in either ``phase_mode``: OpenDSS stamps
@@ -343,6 +385,24 @@ def to_grid(
         raise ConversionError(
             f"earth_return must be 'pgml' or 'opendss', got {earth_return!r}"
         )
+    if centre_tapped not in ("raise", "centre_tap", "two_winding"):
+        raise ConversionError(
+            "centre_tapped must be 'raise', 'centre_tap' or 'two_winding', "
+            f"got {centre_tapped!r}"
+        )
+    if centre_tapped == "centre_tap" and phase_mode is not PhaseMode.THREE_PHASE:
+        raise ConversionError(
+            "centre_tapped='centre_tap' keeps the two legs of the secondary and needs "
+            "phase_mode=THREE_PHASE; use 'two_winding' for the single-phase equivalent."
+        )
+    if (
+        centre_tapped == "two_winding"
+        and phase_mode is not PhaseMode.SINGLE_PHASE_EQUIV
+    ):
+        raise ConversionError(
+            "centre_tapped='two_winding' merges the legs into one node and is only "
+            "defined for phase_mode=SINGLE_PHASE_EQUIV; use 'centre_tap' for THREE_PHASE."
+        )
     line_earth: dict[int, tuple[float, float, float]] = {}
 
     id_map: dict[str, Any] = {
@@ -356,6 +416,7 @@ def to_grid(
         "generator": {},
         "pvsystem": {},
         "storage": {},
+        "centre_tapped": {},
         "slack_v_complex": None,
     }
 
@@ -586,14 +647,41 @@ def to_grid(
     # (a genuinely floating or impedance-grounded neutral) is out of scope
     # (pgml's transformer assembly models solid grounding only) and raises.
     # ---------------------------------------------------------------------- #
+    asymmetric_halves: list[str] = []
     ret = dss.Transformers.First()
     while ret:
         trafo_name = dss.Transformers.Name().lower()
         n_wdg = dss.Transformers.NumWindings()
+        if n_wdg == 3 and centre_tapped != "raise":
+            unit = read_centre_tapped_unit(dss, trafo_name)
+            if (
+                unit.primary_bus not in bus_name_to_node_id
+                or unit.secondary_bus not in bus_name_to_node_id
+            ):
+                ret = dss.Transformers.Next()
+                continue
+            if centre_tapped == "centre_tap" and unit.asymmetry > 1e-6:
+                asymmetric_halves.append(trafo_name)
+            trafo_id = _id.next()
+            id_map["trafo"][trafo_name] = trafo_id
+            id_map["centre_tapped"][trafo_name] = trafo_id
+            branches.append(
+                _centre_tapped_transformer(
+                    unit,
+                    trafo_id,
+                    trafo_name,
+                    bus_name_to_node_id,
+                    phase_mode,
+                    two_pi_f0,
+                )
+            )
+            ret = dss.Transformers.Next()
+            continue
         if n_wdg != 2:
             raise ConversionError(
                 f"OpenDSS transformer '{trafo_name}' has {n_wdg} windings; "
-                "only two-winding transformers are supported."
+                "only two-winding transformers are supported (a split-phase "
+                "service transformer converts with the `centre_tapped` option)."
             )
 
         dss.Circuit.SetActiveElement(f"Transformer.{trafo_name}")
@@ -939,15 +1027,30 @@ def to_grid(
         # NeutralRules convention; delta requires at least 2 phases.
         is_delta = bool(dss.Loads.IsDelta())
         _refuse_open_delta(dss, "Load", load_name, n_phases, is_delta)
+        # A one-phase element on two phase conductors is one phase-to-phase element,
+        # whatever its connection keyword: a pgml two-phase DELTA appliance.
+        one_leg = _one_leg_phases(dss, n_phases, phase_mode)
+        if one_leg is not None:
+            load_phases = list(one_leg)
+            is_delta = True
+            _rate_node_phase_to_phase(node_by_id[bus_name_to_node_id[load_bus_name]])
+            if int(dss.Loads.Model()) != 1:
+                _warn_one_leg_voltage_base(
+                    dss,
+                    "Load",
+                    load_name,
+                    node_by_id[bus_name_to_node_id[load_bus_name]],
+                    report,
+                )
         # DELTA needs >=2 phases (schema validator enforces this). A 1-phase load
         # flagged delta is a misconfiguration; treat it as WYE rather than let the
         # schema raise an error that does not point back to the converter.
         conn = (
             WindingConnection.DELTA
-            if (is_delta and n_phases >= 2)
+            if (is_delta and (n_phases >= 2 or one_leg is not None))
             else WindingConnection.WYE
         )
-        if is_delta and n_phases < 2:
+        if is_delta and n_phases < 2 and one_leg is None:
             _logger.info(
                 "OpenDSS load %s is flagged delta but has a single phase; "
                 "treating it as WYE (delta requires at least 2 phases).",
@@ -1071,8 +1174,13 @@ def to_grid(
 
         is_delta = _dss_query(dss, "Capacitor", cap_name, "conn").lower() == "delta"
         _refuse_open_delta(dss, "Capacitor", cap_name, n_phases, is_delta)
+        one_leg = is_delta and _one_leg_phases(dss, n_phases, phase_mode) is not None
         if is_delta:
-            phase_list = _shunt_phase_conductors(dss, n_phases)
+            phase_list = (
+                list(_one_leg_phases(dss, n_phases, phase_mode))
+                if one_leg
+                else _shunt_phase_conductors(dss, n_phases)
+            )
             connection = WindingConnection.DELTA
             if phase_list is None or len(phase_list) < 2:
                 _logger.warning(
@@ -1101,6 +1209,10 @@ def to_grid(
         cuf_per_step = _parse_dss_float_array(dss.Text.Result())
         states = list(dss.Capacitors.States())
         c_per_phase_f = sum(cuf for cuf, on in zip(cuf_per_step, states) if on) * 1.0e-6
+        if one_leg:
+            # pgml's two-phase delta shunt stamps two cyclic legs between the same
+            # pair; one OpenDSS leg is their sum, so each leg takes half.
+            c_per_phase_f /= 2.0
 
         cap_id = _id.next()
         id_map["capacitor"][cap_name] = cap_id
@@ -1155,8 +1267,13 @@ def to_grid(
 
         is_delta = _dss_query(dss, "Reactor", reactor_name, "conn").lower() == "delta"
         _refuse_open_delta(dss, "Reactor", reactor_name, n_phases, is_delta)
+        one_leg = is_delta and _one_leg_phases(dss, n_phases, phase_mode) is not None
         if is_delta:
-            phase_list = _shunt_phase_conductors(dss, n_phases)
+            phase_list = (
+                list(_one_leg_phases(dss, n_phases, phase_mode))
+                if one_leg
+                else _shunt_phase_conductors(dss, n_phases)
+            )
             connection = WindingConnection.DELTA
             if phase_list is None or len(phase_list) < 2:
                 _logger.warning(
@@ -1221,6 +1338,13 @@ def to_grid(
                     abs(x_ohm / r_ohm),
                 )
 
+        if one_leg:
+            # see the Capacitor above: one OpenDSS leg is the sum of two pgml legs
+            g_scalar /= 2.0
+            c_scalar /= 2.0
+            if l_scalar is not None:
+                l_scalar *= 2.0
+
         reactor_id = _id.next()
         id_map["reactor"][reactor_name] = reactor_id
         appliances.append(
@@ -1256,12 +1380,17 @@ def to_grid(
 
         is_delta = bool(dss.Generators.IsDelta())
         _refuse_open_delta(dss, "Generator", gen_name, n_phases, is_delta)
+        one_leg = _one_leg_phases(dss, n_phases, phase_mode)
+        if one_leg is not None:
+            gen_phases = list(one_leg)
+            is_delta = True
+            _rate_node_phase_to_phase(node_by_id[bus_name_to_node_id[gen_bus_name]])
         conn = (
             WindingConnection.DELTA
-            if (is_delta and n_phases >= 2)
+            if (is_delta and (n_phases >= 2 or one_leg is not None))
             else WindingConnection.WYE
         )
-        if is_delta and n_phases < 2:
+        if is_delta and n_phases < 2 and one_leg is None:
             _logger.info(
                 "OpenDSS generator %s is flagged delta but has a single "
                 "phase; treating it as WYE (delta requires at least 2 "
@@ -1306,7 +1435,14 @@ def to_grid(
                 gen_obj.return_path = rp
         if der_harmonics:
             gen_obj.harmonic_impedance, gen_obj.spectrum = _der_harmonic_model(
-                dss, "Generator", gen_name, n_phases, conn, phase_mode, f0_hz
+                dss,
+                "Generator",
+                gen_name,
+                n_phases,
+                conn,
+                phase_mode,
+                f0_hz,
+                one_leg=one_leg is not None,
             )
         appliances.append(gen_obj)
         ret = dss.Generators.Next()
@@ -1334,9 +1470,14 @@ def to_grid(
 
         is_delta = _dss_query(dss, "PVSystem", pv_name, "conn").lower() == "delta"
         _refuse_open_delta(dss, "PVSystem", pv_name, n_phases, is_delta)
+        one_leg = _one_leg_phases(dss, n_phases, phase_mode)
+        if one_leg is not None:
+            pv_phases = list(one_leg)
+            is_delta = True
+            _rate_node_phase_to_phase(node_by_id[bus_name_to_node_id[pv_bus_name]])
         conn = (
             WindingConnection.DELTA
-            if (is_delta and n_phases >= 2)
+            if (is_delta and (n_phases >= 2 or one_leg is not None))
             else WindingConnection.WYE
         )
 
@@ -1366,7 +1507,14 @@ def to_grid(
                 pv_obj.return_path = rp
         if der_harmonics:
             pv_obj.harmonic_impedance, pv_obj.spectrum = _der_harmonic_model(
-                dss, "PVSystem", pv_name, n_phases, conn, phase_mode, f0_hz
+                dss,
+                "PVSystem",
+                pv_name,
+                n_phases,
+                conn,
+                phase_mode,
+                f0_hz,
+                one_leg=one_leg is not None,
             )
         appliances.append(pv_obj)
         ret = dss.PVsystems.Next()
@@ -1394,9 +1542,14 @@ def to_grid(
 
         is_delta = _dss_query(dss, "Storage", bat_name, "conn").lower() == "delta"
         _refuse_open_delta(dss, "Storage", bat_name, n_phases, is_delta)
+        one_leg = _one_leg_phases(dss, n_phases, phase_mode)
+        if one_leg is not None:
+            bat_phases = list(one_leg)
+            is_delta = True
+            _rate_node_phase_to_phase(node_by_id[bus_name_to_node_id[bat_bus_name]])
         conn = (
             WindingConnection.DELTA
-            if (is_delta and n_phases >= 2)
+            if (is_delta and (n_phases >= 2 or one_leg is not None))
             else WindingConnection.WYE
         )
 
@@ -1441,7 +1594,14 @@ def to_grid(
 
         if der_harmonics:
             impedance, spectrum = _der_harmonic_model(
-                dss, "Storage", bat_name, n_phases, conn, phase_mode, f0_hz
+                dss,
+                "Storage",
+                bat_name,
+                n_phases,
+                conn,
+                phase_mode,
+                f0_hz,
+                one_leg=one_leg is not None,
             )
             storage_kwargs.update(harmonic_impedance=impedance, spectrum=spectrum)
         appliances.append(
@@ -1484,8 +1644,8 @@ def to_grid(
     #     `StorageController`, `Fault`, `Relay`, `Recloser`, `Fuse`,         #
     #     `Sensor` (`InvControl` is read in step 11; its unmapped modes are  #
     #     reported there). A 3-winding `Transformer` is NOT counted here --  #
-    #     it already raises `ConversionError` above (a hard scope boundary, #
-    #     not a silent drop).                                               #
+    #     it is converted (`centre_tapped`) or raises `ConversionError`      #
+    #     above (a hard scope boundary, not a silent drop).                  #
     # ---------------------------------------------------------------------- #
     _handled_dss_classes = {
         "vsource",
@@ -1530,6 +1690,9 @@ def to_grid(
         grid, _logger, tool="OpenDSS", requested=harmonic_line_model
     )
     _apply_line_earth_return(grid, line_earth, f0_hz, earth_return, report)
+    _record_centre_tapped(
+        grid, id_map["centre_tapped"], centre_tapped, asymmetric_halves, report
+    )
     finalize_report(report, grid, _logger)
     if return_report:
         return grid, id_map, report
@@ -1539,6 +1702,114 @@ def to_grid(
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+
+def _centre_tapped_transformer(
+    unit: CentreTappedUnit,
+    trafo_id: int,
+    name: str,
+    bus_name_to_node_id: dict[str, int],
+    phase_mode: PhaseMode,
+    two_pi_f0: float,
+) -> Transformer:
+    """Schema transformer of a split-phase unit (see ``to_grid`` ``centre_tapped``)."""
+    s_hv = unit.s_rated_va
+    g_m = unit.noload_loss_pct / 100.0 * s_hv / unit.u_rated_from_v**2
+    l_m: Optional[float] = None
+    if unit.imag_pct > 0.0:
+        b_m = unit.imag_pct / 100.0 * s_hv / unit.u_rated_from_v**2
+        l_m = 1.0 / (two_pi_f0 * b_m)
+    common: dict[str, Any] = dict(
+        id=trafo_id,
+        name=name,
+        from_node=bus_name_to_node_id[unit.primary_bus],
+        to_node=bus_name_to_node_id[unit.secondary_bus],
+        series_resistance_ohm=unit.series_resistance_ohm,
+        series_inductance_h=unit.series_reactance_ohm / two_pi_f0,
+        magnetizing_conductance_s=g_m,
+        magnetizing_inductance_h=l_m,
+        harmonic_xr_constant=unit.xr_constant,
+        provenance=_PROVENANCE,
+    )
+    if phase_mode is PhaseMode.SINGLE_PHASE_EQUIV:
+        return Transformer(
+            **common,
+            from_phases=phases_for(phase_mode),
+            to_phases=phases_for(phase_mode),
+            s_rated_va=equivalent_power(phase_mode, s_hv),
+            u_rated_from_v=equivalent_voltage(phase_mode, unit.u_rated_from_v),
+            u_rated_to_v=equivalent_voltage(phase_mode, unit.u_rated_to_v),
+            from_connection=WindingConnection.WYE_GROUNDED,
+            to_connection=WindingConnection.WYE_GROUNDED,
+            tap=ComplexTap(ratio_magnitude=unit.ratio, shift_deg=0.0),
+        )
+    neutral = (Phase.N,) if unit.centre == 4 else ()
+    return Transformer(
+        **common,
+        from_phases=unit.primary_phases,
+        to_phases=(unit.x1, unit.x2) + neutral,
+        s_rated_va=s_hv,
+        u_rated_from_v=unit.u_rated_from_v,
+        u_rated_to_v=unit.u_rated_to_v,
+        from_connection=(
+            WindingConnection.DELTA
+            if unit.primary_delta
+            else WindingConnection.WYE_GROUNDED
+        ),
+        to_connection=WindingConnection.WYE_GROUNDED,
+        tap=ComplexTap(ratio_magnitude=unit.ratio, shift_deg=0.0),
+        centre_tap=CentreTap(
+            half_resistance_ohm=unit.half_resistance_ohm,
+            half_inductance_h=unit.half_reactance_ohm / two_pi_f0,
+        ),
+    )
+
+
+def _record_centre_tapped(
+    grid: Grid,
+    names: dict[str, int],
+    option: str,
+    asymmetric: list[str],
+    report: ConversionReport,
+) -> None:
+    """Stamp the count on the grid and report the converted split-phase units."""
+    if not names:
+        return
+    grid.metadata.tags["centre_tapped_units"] = str(len(names))
+    grid.metadata.tags["centre_tapped_mode"] = option
+    if option == "two_winding":
+        message = (
+            f"{len(names)} split-phase (centre-tapped, three-winding) transformer(s) "
+            "replaced by a two-winding single-phase transformer of the same kVA, "
+            "with the secondary as one winding at the full voltage and the legs "
+            "merged into one node; the leg imbalance and centre-tap current are "
+            "not represented."
+        )
+        report.approximated(
+            "opendss.centre_tapped_two_winding",
+            message,
+            element_type="transformer",
+            ids=list(names),
+            affects=("fundamental", "unbalanced", "harmonic"),
+            announced=True,
+        )
+    else:
+        message = (
+            f"{len(names)} split-phase transformer(s) converted to a centre-tapped "
+            "transformer."
+        )
+    if asymmetric:
+        report.approximated(
+            "opendss.centre_tapped_halves",
+            f"{len(asymmetric)} split-phase transformer(s) have half windings of "
+            "different leakage (XHL != XHT); the centre-tap model has two equal "
+            "halves, so each takes the mean. The primary-to-full-secondary impedance "
+            "is exact; the voltage difference between unequally loaded legs is not.",
+            element_type="transformer",
+            ids=asymmetric,
+            affects=("unbalanced", "harmonic"),
+        )
+    _logger.warning("OpenDSS: %s Names: %s", message, ", ".join(list(names)[:20]))
 
 
 def _xy_curve(dss: Any, name: str) -> Characteristic:
@@ -1648,10 +1919,13 @@ def _import_inv_controls(
                 kva = float(dss.Properties.Value("kva")) * 1e3
                 node = node_by_id[der.node]
                 kv_node = equivalent_voltage(phase_mode, kv)
-                if abs(kv_node - float(node.u_rated_v)) > 1e-6 * float(node.u_rated_v):
+                node_rated_v = _nameplate_voltage(
+                    node, delta=der.connection == WindingConnection.DELTA
+                )
+                if abs(kv_node - node_rated_v) > 1e-6 * node_rated_v:
                     raise ConversionError(
                         f"{entry}: element kv {kv:g} V differs from the node rated "
-                        f"voltage {float(node.u_rated_v):g} V, so the curve voltage "
+                        f"voltage {node_rated_v:g} V, so the curve voltage "
                         "base is not the node base"
                     )
                 if law != "vw" and q_ref == "VARMAX":
@@ -2051,13 +2325,23 @@ def _der_harmonic_model(
     connection: WindingConnection,
     phase_mode: PhaseMode,
     f0_hz: float,
+    *,
+    one_leg: bool = False,
 ) -> tuple[HarmonicImpedance, Optional[StaticSpectrum]]:
     """Read the native passive impedance and internal-voltage spectrum.
 
     Machine harmonics use pure Xdpp; XRdp belongs to the dynamic model. PV and
     storage use %R/%X on the device's own kV/kVA base. OpenDSS scales the imaginary
     part of the resulting *admittance*, which differs from series R/L when R>0.
+    A one-phase element across two phase conductors (``one_leg``) raises: pgml's
+    ``opendss_voltage`` reference is not defined on a two-phase delta device.
     """
+    if one_leg:
+        raise ConversionError(
+            f"{class_name}.{name}: native harmonic import does not support a "
+            "one-phase element across two phase conductors (a phase-to-phase "
+            "element); use der_harmonics=False for fundamental-only import"
+        )
     native_conn = _dss_query(dss, class_name, name, "conn").lower()
     if n_phases not in (1, 3) or (n_phases == 1 and native_conn == "delta"):
         raise ConversionError(
@@ -2128,6 +2412,100 @@ def _der_harmonic_model(
     finally:
         dss.Circuit.SetActiveElement(f"{class_name}.{name}")
     return impedance, spectrum
+
+
+def _nameplate_voltage(node: Any, *, delta: bool = False) -> float:
+    """The voltage [V] an element's ``kV`` is compared with, from the node's ratings.
+
+    Built from :func:`pgml.assembly.node_voltage_magnitude`, so a node that sets
+    ``u_rated_ln_v`` is read correctly. A delta element sees the phase-to-phase rating.
+    Any other element sees the node nameplate as the reader stores it: line-to-line on
+    a node with three or more phase rows, line-to-neutral on a node with fewer.
+    """
+    if delta:
+        return float(node_voltage_magnitude(node, line_to_line=True, plain=True))
+    line_to_neutral = float(node_voltage_magnitude(node, plain=True))
+    return line_to_neutral * _SQRT3 if len(node.phases) >= 3 else line_to_neutral
+
+
+def _one_leg_phases(
+    dss: Any, n_phases: int, phase_mode: PhaseMode
+) -> Optional[tuple[Phase, Phase]]:
+    """The two phases of a one-phase element placed across two phase conductors.
+
+    A one-phase OpenDSS element has two conductors: for ``conn=delta`` the two ends
+    of its single phase-to-phase leg, for ``conn=wye`` the phase and its return
+    terminal (``NodeOrder()`` of a ``Load``, ``Generator``, ``PVSystem``, ``Storage``
+    or of a single-terminal delta ``Capacitor``/``Reactor``). When the second
+    conductor is itself a phase (``bus.1.2``) the element sits between the two phases
+    in either connection: a pgml two-phase DELTA appliance, ordered as OpenDSS orders
+    it. A neutral or ground return (``bus.1``, ``bus.1.0``, ``bus.1.4``) is not a leg
+    and returns ``None``, as does anything outside :data:`PhaseMode.THREE_PHASE`
+    (the single-phase equivalent has one phase row). The active ``CktElement`` must
+    be the element in question.
+    """
+    if n_phases != 1 or phase_mode is not PhaseMode.THREE_PHASE:
+        return None
+    node_order = [int(n) for n in dss.CktElement.NodeOrder()]
+    if len(node_order) != 2:
+        return None
+    first, second = node_order
+    if first == second or not (1 <= first <= 3 and 1 <= second <= 3):
+        return None
+    return _phase_num_to_enum(first), _phase_num_to_enum(second)
+
+
+def _rate_node_phase_to_phase(node: Any) -> None:
+    """Give a node with fewer than three phase rows the rating a delta element needs.
+
+    The reader stores such a node line-to-neutral (``u_rated_v = U_LL/sqrt(3)``). A
+    delta appliance is rated at ``u_rated_v`` taken as phase-to-phase, which on that
+    node needs ``u_rated_ln_v`` (:func:`pgml.assembly.node_voltage_magnitude`): the
+    stored value becomes ``u_rated_ln_v`` and ``u_rated_v`` the phase-to-phase
+    voltage, so every wye element and per-unit base on the node is unchanged.
+    """
+    if len(node.phases) >= 3 or node.u_rated_ln_v is not None:
+        return
+    line_to_neutral = float(node.u_rated_v)
+    node.u_rated_v = line_to_neutral * _SQRT3
+    node.u_rated_ln_v = line_to_neutral
+
+
+def _warn_one_leg_voltage_base(
+    dss: Any, kind: str, name: str, node: Any, report: ConversionReport
+) -> None:
+    """Report a one-leg element whose ``kV`` is not the node's phase-to-phase voltage.
+
+    A constant-impedance, constant-current or ZIP element is referred to its own
+    ``kV`` by OpenDSS and to the node's phase-to-phase rating by pgml, so a different
+    ``kV`` changes the element's admittance (by the squared ratio) and current.
+    Nominal P/Q are not rescaled.
+    """
+    kv_v = float(dss.Properties.Value("kV")) * 1_000.0
+    node_v = float(node_voltage_magnitude(node, line_to_line=True, plain=True))
+    if abs(kv_v - node_v) <= 1e-3 * node_v:
+        return
+    _logger.warning(
+        "OpenDSS %s '%s' spans two phases with kV=%g V, but the node is rated %g V "
+        "phase-to-phase; its voltage-dependent law is referred to the node rating, "
+        "so a constant-impedance/-current/ZIP element differs from OpenDSS by "
+        "the ratio of the two.",
+        kind,
+        name,
+        kv_v,
+        node_v,
+    )
+    report.approximated(
+        "load.one_leg_voltage_base",
+        "A voltage-dependent load across two phases is referred to its own kV by "
+        "OpenDSS and to the node's phase-to-phase rating by pgml; the two differ for "
+        "this element. Nominal P/Q are not rescaled.",
+        element_type="load",
+        ids=[name],
+        affects=("fundamental", "unbalanced", "harmonic"),
+        values={"element_kv_v": kv_v, "node_rating_v": node_v},
+        announced=True,
+    )
 
 
 def _refuse_open_delta(
@@ -2295,8 +2673,9 @@ def _generator_voltage_regulation(dss, gen_name: str, *, n_phases, node, connect
         return None
     if connection is WindingConnection.DELTA:
         raise ConversionError(
-            f"OpenDSS generator {gen_name} is delta-connected with model=3 "
-            "(constant |V|). Voltage regulation is modelled for a WYE terminal only "
+            f"OpenDSS generator {gen_name} is delta-connected (or a one-phase "
+            "element across two phases) with model=3 (constant |V|). Voltage "
+            "regulation is modelled for a WYE terminal only "
             "-- a delta element's reactive current is shared between two node rows, "
             "so the regulated row pair cannot be formed. Connect it in wye, or use a "
             "PQ generator model."
@@ -2305,7 +2684,7 @@ def _generator_voltage_regulation(dss, gen_name: str, *, n_phases, node, connect
     gen_kv = float(dss.Properties.Value("kV"))
     # Generator kV: L-L for >= 2 phases, L-N for a single-phase machine.
     gen_base_ln_v = gen_kv * 1_000.0 / (_SQRT3 if n_phases >= 2 else 1.0)
-    node_base_ln_v = float(phase_voltage_magnitude(node.u_rated_v, len(node.phases)))
+    node_base_ln_v = float(node_voltage_magnitude(node, plain=True))
     v_set_pu = v_pu_dss * gen_base_ln_v / node_base_ln_v
     if abs(gen_base_ln_v - node_base_ln_v) > 1.0e-6 * node_base_ln_v:
         _logger.info(

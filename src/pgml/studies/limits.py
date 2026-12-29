@@ -1,7 +1,8 @@
 """Operating limits of a planning study and the branch ratings they are checked against.
 
 :class:`HostingLimits` is the set of limits a hosting-capacity search keeps (voltage band,
-thermal loading of lines and transformers, optional unbalance and harmonic distortion).
+voltage rise over the base case, thermal loading of lines and transformers, optional
+unbalance and harmonic distortion).
 :func:`branch_ratings` resolves the thermal rating of every branch from the grid itself:
 a line's ampacity comes from its catalog type, a transformer's apparent-power rating from
 the component or its catalog type. Both are plain data, independent of any solve.
@@ -118,7 +119,8 @@ class HostingLimits:
         1.10 are the EN 50160 supply band. A stricter rise limit is a different upper
         bound: VDE-AR-N 4105, for example, allows new generation in a low-voltage grid
         to raise the voltage by at most 3 %, which ``v_max_pu=1.03`` expresses for a
-        grid operated at 1.0 pu.
+        grid operated at 1.0 pu, and :attr:`v_rise_max_pu` expresses relative to the
+        base case.
     line_loading:
         Largest allowed conductor current of a line as a fraction of its ampacity
         (:func:`branch_ratings`), RMS over the solved orders, checked at both terminals
@@ -146,6 +148,14 @@ class HostingLimits:
         section, for example, is ``neutral_loading=0.5`` with ``line_loading=1.0``;
         ``1.0`` holds the neutral to the phase ampacity. Unbalance and triplen harmonics
         load the neutral of a four-wire line even when every phase is within its rating.
+    v_rise_max_pu:
+        Largest allowed RISE of the fundamental phase-to-neutral voltage magnitude of
+        every phase conductor over its value in the study's base case, in per unit of
+        the nominal line-to-neutral voltage; ``None`` (default) does not check it.
+        ``0.03`` is the VDE-AR-N 4105 rule for new generation in a low-voltage grid
+        (the rise the new units cause, whatever the grid's voltage before them). Only
+        a study with a base case judges it (hosting capacity); the enhancement
+        sensitivities refuse it.
     """
 
     v_min_pu: Optional[float] = 0.90
@@ -155,6 +165,7 @@ class HostingLimits:
     vuf_max: Optional[float] = None
     thd_max: Optional[float] = None
     neutral_loading: Optional[float] = None
+    v_rise_max_pu: Optional[float] = None
 
     def __post_init__(self) -> None:
         for name, value in asdict(self).items():
@@ -183,6 +194,27 @@ class HostingLimits:
     def from_dict(cls, data: Mapping[str, Any]) -> "HostingLimits":
         """Rebuild from :meth:`to_dict` output; absent keys take the defaults."""
         return cls(**dict(data))
+
+
+def _with_line_ampacity(
+    grid: Grid,
+    ratings: dict[int, BranchRating],
+    line_ampacity_a: Mapping[int, float],
+) -> dict[int, BranchRating]:
+    """``ratings`` with the ampacity of the lines ``line_ampacity_a`` names replaced."""
+    lines = {int(b.id) for b in grid.branches if isinstance(b, Line)}
+    out = dict(ratings)
+    for bid, amp in line_ampacity_a.items():
+        bid = int(bid)
+        if bid not in lines:
+            raise InputError(f"line_ampacity_a names branch {bid}, which is no line")
+        amp = float(amp)
+        if not (math.isfinite(amp) and amp > 0.0):
+            raise InputError(
+                f"line_ampacity_a[{bid}] must be a positive finite current, got {amp!r}"
+            )
+        out[bid] = BranchRating(i_max_a=amp, s_rated_va=None)
+    return out
 
 
 def _sqrt(x: Tensor) -> Tensor:
@@ -214,7 +246,8 @@ class _LimitElements:
       representation, :func:`pgml.representation.system_totals`);
     - ``abc_nodes``: nodes carrying phases a, b and c (rows of ``vuf``);
     - ``lines``: ``(branch_id, i_max_a, live_from, live_to)`` of every in-service line
-      with an ampacity (:func:`branch_ratings`); ``neutral_lines`` the subset with a
+      with an ampacity (:func:`branch_ratings`, or ``line_ampacity_a`` where that names
+      the line); ``neutral_lines`` the subset with a
       neutral conductor at either terminal;
     - ``transformers``: ``(branch_id, terminals)`` of every in-service rated
       transformer, ``terminals`` the ``(phase mask, u_ln * n_covered / s_rated)`` pair
@@ -223,7 +256,9 @@ class _LimitElements:
       representation's power factor, :func:`pgml.representation.system_totals`).
     """
 
-    def __init__(self, grid: Grid) -> None:
+    def __init__(
+        self, grid: Grid, line_ampacity_a: Optional[Mapping[int, float]] = None
+    ) -> None:
         index = node_phase_index(grid)
         self.n_rows = index.size
         base = base_voltage_per_row(grid, dtype=torch.float64)
@@ -248,6 +283,8 @@ class _LimitElements:
         self.abc_nodes = [n.id for n in abc_nodes]
 
         ratings = branch_ratings(grid)
+        if line_ampacity_a:
+            ratings = _with_line_ampacity(grid, ratings, line_ampacity_a)
         # Phase conductors one stored row stands for: 3 on a per-phase equivalent.
         self.conductors_per_row = system_totals(grid).power_factor
         self.lines = []
@@ -306,7 +343,7 @@ class _LimitElements:
             float64 tensors on ``v``'s device, on the autograd tape of ``v``:
             ``"v_pu"`` ``[B, R]`` fundamental phase-to-neutral magnitude per unit of
             the nominal line-to-neutral voltage (``live_desc`` order; present when
-            either voltage bound is set); ``"vuf"`` ``[B, K]`` ``|V2| / |V1|``
+            either voltage bound or the rise limit is set); ``"vuf"`` ``[B, K]`` ``|V2| / |V1|``
             (``abc_nodes``); ``"thd"`` ``[B, R]`` voltage THD over the solved orders;
             ``"line_loading"`` ``[B, L]`` largest phase-conductor RMS current over
             both terminals per ampacity (``lines``); ``"neutral_loading"`` ``[B, Ln]``
@@ -325,7 +362,11 @@ class _LimitElements:
         v_n = v[..., self.neutral_rows.clamp_min(0).to(dev)]
         v_pn = v_live - torch.where(has_n, v_n, torch.zeros_like(v_n))  # [B, H, R]
         mag = v_pn.abs().to(torch.float64)
-        if limits.v_max_pu is not None or limits.v_min_pu is not None:
+        if (
+            limits.v_max_pu is not None
+            or limits.v_min_pu is not None
+            or limits.v_rise_max_pu is not None
+        ):
             out["v_pu"] = mag[:, h1, :] / self.live_base.to(dev)
         if limits.vuf_max is not None and self.abc_nodes:
             v1 = v[:, h1, :][:, self.abc_rows.to(dev)]  # [B, K, 3]
