@@ -25,7 +25,13 @@ Signatures: docstrings / API_INDEX.md. User guide: `docs/pgml/studies/`.
   `thd`, `line_loading`, `neutral_loading`, `transformer_loading`,
   `transformer_terminal_loading`) of a solved state. Hosting and the enhancement study
   both judge through it.
-- `hosting.py` — `hosting_capacity` and `HostingCapacity`.
+- `hosting.py` — `hosting_capacity` and `HostingCapacity`; the private `_Study` (extended
+  grid, batched evaluation, optional injection `plan`) and `_search` (bracket + lockstep
+  bisection) that the adoption study reuses.
+- `adoption.py` — `adoption_hosting_capacity` / `AdoptionHostingCapacity` (many units
+  installed along ordered paths, one scenario per path) and the probabilistic rooftop-PV
+  study `pv_hosting_capacity` / `PVHostingConfig` / `PVHostingCapacity` with its helpers
+  `pv_connections`, `minimum_load_operating_point`, `draw_pv_paths`.
 - `enhancement.py` — `enhancement_sensitivities` and `EnhancementSensitivities`; the
   private `_Problem` (extended grid, leaves, `forward` = solve + stress on the tape, the
   function the gradcheck checks) and `_Forward`.
@@ -166,6 +172,13 @@ Signatures: docstrings / API_INDEX.md. User guide: `docs/pgml/studies/`.
   optional limit `HostingLimits.neutral_loading` (fraction of the phase ampacity), binding
   kind `line_neutral`, margin key `neutral_loading`.
 - Not differentiable (feasibility is boolean); the search runs under `torch.no_grad()`.
+- `HostingLimits.v_rise_max_pu` is judged against the base case's own voltages (stored by
+  `set_base`); the base evaluation has zero rise. The enhancement study refuses it (its
+  stress is measured from 1 pu).
+- Adoption paths: the added power of every bus is continuous and non-decreasing in the
+  trial power (partial last unit, proportional scaling beyond the path total); keep it
+  so, the bisection relies on it. With the default `plan=None` the single-bus study is
+  unchanged (same scenarios, same trial sequence).
 
 ## Enhancement sensitivity decisions an edit must not undo
 
